@@ -69,6 +69,28 @@ class TestLoadConditions(unittest.TestCase):
 class TestFindAllMatches(unittest.TestCase):
     """Test cases for find_all_matches function."""
 
+    def test_acl_add_delete_qualified_vpp_topology_preserves_other_guards(self):
+        session = MagicMock()
+        session.config.option.mark_conditions_files = [
+            "tests/common/plugins/conditional_mark/tests_mark_conditions_sonic_vpp.yaml"
+        ]
+        conditions = load_conditions(session)
+        nodeid = "acl/test_stress_acl.py::test_acl_add_del_stress"
+        cases = [
+            ("vpp", "t1", "t1-lag", False),
+            ("vpp", "t0", "t0", True),
+            ("vpp", "t1", "t1", True),
+            ("vpp", "t2", "t2", True),
+            ("vs", "t1", "t1-lag", False),
+            ("mellanox", "t1", "t1-lag", False),
+        ]
+        for asic_type, topo_type, topo_name, expected_skip in cases:
+            facts = {"asic_type": asic_type, "topo_type": topo_type, "topo_name": topo_name}
+            with self.subTest(facts=facts):
+                matches = find_all_matches(nodeid, conditions, session, False, facts)
+                skipped = any("skip" in marks for match in matches for marks in match.values())
+                self.assertEqual(skipped, expected_skip)
+
     # Test case 1: The condition in the longest matching entry is True
     # Use the conditions in the longest matching entry.
     def test_true_conditions_in_longest_entry(self):

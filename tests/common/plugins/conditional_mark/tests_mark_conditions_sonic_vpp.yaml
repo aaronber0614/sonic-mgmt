@@ -13,7 +13,7 @@ acl/test_stress_acl.py::test_acl_add_del_stress:
             Failed/Errored: To be included
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['vpp']"
+      - "asic_type == 'vpp' and not (topo_type == 't1' and topo_name == 't1-lag')"
 
 #######################################
 #####           BFD               #####
