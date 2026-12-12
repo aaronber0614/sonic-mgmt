@@ -1,5 +1,6 @@
 import logging
 import secrets
+import shlex
 import time
 from passlib.hash import cisco_type7
 
@@ -303,6 +304,53 @@ def cleanup_macsec_configuration(duthost, ctrl_links, profile_name):
         assert wait_until(30, 1, 0, lambda d=d: not get_mka_session(d))
 
 
+def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
+    logger.error("MACsec readiness diagnostic: DUT %s/%s, peer %s/%s",
+                 duthost.hostname, dut_port, neighbor.hostname, neighbor_port)
+    status_script = (
+        "import json,subprocess,sys; "
+        "r=subprocess.run(['wpa_cli','-i',sys.argv[1],'status'],capture_output=True,text=True); "
+        "allowed={'wpa_state','suppPortStatus','EAP state','PAE state','portStatus','MKA state'}; "
+        "fields=dict(line.split('=',1) for line in r.stdout.splitlines() if '=' in line); "
+        "print(json.dumps({'returncode':r.returncode,'status':"
+        "{k:v for k,v in fields.items() if k in allowed}})); sys.exit(r.returncode)"
+    )
+    commands = [
+        "docker exec macsec supervisorctl status",
+        "docker exec macsec python3 -c {} {}".format(shlex.quote(status_script), shlex.quote(dut_port)),
+        "ip -j -d link show dev {}".format(shlex.quote(dut_port)),
+        "sonic-db-cli APPL_DB keys {}".format(shlex.quote("MACSEC_*_TABLE:{}*".format(dut_port))),
+    ]
+    for command in commands:
+        duthost.command(command, module_ignore_errors=True)
+
+    # Count EAPOL directions without logging packet payloads or writing a capture.
+    packet_script = (
+        "import collections,json,socket,sys,time\n"
+        "counts=collections.Counter()\n"
+        "with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x888e)) as sock:\n"
+        " sock.bind((sys.argv[1],0))\n"
+        " end=time.monotonic()+12\n"
+        " while time.monotonic()<end:\n"
+        "  sock.settimeout(max(0.001,end-time.monotonic()))\n"
+        "  try:\n"
+        "   packet,address=sock.recvfrom(65535)\n"
+        "  except socket.timeout:\n"
+        "   break\n"
+        "  counts['outgoing' if address[2]==socket.PACKET_OUTGOING else 'incoming']+=1\n"
+        "print(json.dumps({'eapol_12s':{'outgoing':counts['outgoing'],'incoming':counts['incoming']}}))\n"
+    )
+    duthost.command("python3 -c {} {}".format(shlex.quote(packet_script), shlex.quote(dut_port)),
+                    module_ignore_errors=True)
+    if isinstance(neighbor, EosHost):
+        neighbor.eos_command(commands=[
+            "show version | json",
+            "show interfaces {} | json".format(neighbor_port),
+            "show mac security interface {} | json".format(neighbor_port),
+            "bash sudo ip -j -d link show",
+        ], module_ignore_errors=True)
+
+
 def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priority,
                                cipher_suite, primary_cak, primary_ckn, policy, send_sci, rekey_period, tbinfo):
     logger.info("Setup macsec configuration step1: set macsec profile")
@@ -332,9 +380,12 @@ def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priori
 
     # 3. Wait for interface's macsec ready
     for dut_port, nbr in list(ctrl_links.items()):
-        assert wait_until(300, 3, 0,
-                          lambda: duthost.iface_macsec_ok(dut_port) and
-                          nbr["host"].iface_macsec_ok(nbr["port"]))
+        ready = wait_until(300, 3, 0,
+                           lambda: duthost.iface_macsec_ok(dut_port) and
+                           nbr["host"].iface_macsec_ok(nbr["port"]))
+        if not ready and duthost.facts["asic_type"] == "vpp":
+            _log_vpp_macsec_readiness(duthost, dut_port, nbr["host"], nbr["port"])
+        assert ready
 
     # Enabling macsec may cause link flap, which impacts LACP, BGP, etc
     # protocols. To hold some time for protocol recovery.
