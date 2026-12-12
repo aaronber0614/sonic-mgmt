@@ -309,7 +309,8 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
                  duthost.hostname, dut_port, neighbor.hostname, neighbor_port)
     status_script = (
         "import json,subprocess,sys; "
-        "r=subprocess.run(['wpa_cli','-i',sys.argv[1],'status'],capture_output=True,text=True); "
+        "r=subprocess.run(['wpa_cli','-g','/var/run/'+sys.argv[1],'IFNAME='+sys.argv[1],'status'],"
+        "capture_output=True,text=True); "
         "allowed={'wpa_state','suppPortStatus','EAP state','PAE state','portStatus','MKA state'}; "
         "fields=dict(line.split('=',1) for line in r.stdout.splitlines() if '=' in line); "
         "print(json.dumps({'returncode':r.returncode,'status':"
@@ -328,8 +329,10 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
     packet_script = (
         "import collections,json,socket,sys,time\n"
         "counts=collections.Counter()\n"
+        "interfaces=collections.defaultdict(collections.Counter)\n"
         "with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x0003)) as sock:\n"
-        " sock.bind((sys.argv[1],0))\n"
+        " if sys.argv[1]!='*':\n"
+        "  sock.bind((sys.argv[1],0))\n"
         " end=time.monotonic()+12\n"
         " while time.monotonic()<end:\n"
         "  sock.settimeout(max(0.001,end-time.monotonic()))\n"
@@ -339,8 +342,11 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
         "   break\n"
         "  if packet[12:14]!=bytes.fromhex('888e'):\n"
         "   continue\n"
-        "  counts['outgoing' if address[2]==socket.PACKET_OUTGOING else 'incoming']+=1\n"
-        "print(json.dumps({'eapol_12s':{'outgoing':counts['outgoing'],'incoming':counts['incoming']}}))\n"
+        "  direction='outgoing' if address[2]==socket.PACKET_OUTGOING else 'incoming'\n"
+        "  counts[direction]+=1\n"
+        "  interfaces[address[0]][direction]+=1\n"
+        "print(json.dumps({'eapol_12s':{'outgoing':counts['outgoing'],'incoming':counts['incoming']},"
+        "'interfaces':dict(interfaces)}))\n"
     )
     duthost.command("python3 -c {} {}".format(shlex.quote(packet_script), shlex.quote(dut_port)),
                     module_ignore_errors=True)
@@ -349,8 +355,16 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
             "show version | json",
             "show interfaces {} | json".format(neighbor_port),
             "show mac security interface {} | json".format(neighbor_port),
-            "bash sudo ip -j -d link show",
         ], module_ignore_errors=True)
+        # EosHost scopes bash into a VRF; observe physical ports in PID1's netns.
+        initial_ns = "bash sudo nsenter --net=/proc/1/ns/net -- "
+        for command in [
+            "show mac security interface | json",
+            "bash ps -eo comm= | grep -Ei 'macsec|mka|wpa'",
+            initial_ns + "ip -j -d link show",
+            initial_ns + "python3 -c {} '*'".format(shlex.quote(packet_script)),
+        ]:
+            neighbor.eos_command(commands=[command], module_ignore_errors=True)
 
 
 def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priority,
