@@ -358,11 +358,12 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
         ], module_ignore_errors=True)
         # EosHost scopes bash into a VRF; observe physical ports in PID1's netns.
         initial_ns = "bash sudo nsenter --net=/proc/1/ns/net -- "
+        peer_packet_script = "exec({!r})".format(packet_script)
         for command in [
             "show mac security interface | json",
             "bash ps -eo comm= | grep -Ei 'macsec|mka|wpa'",
             initial_ns + "ip -j -d link show",
-            initial_ns + "python3 -c {} '*'".format(shlex.quote(packet_script)),
+            initial_ns + "python3 -c {} '*'".format(shlex.quote(peer_packet_script)),
         ]:
             neighbor.eos_command(commands=[command], module_ignore_errors=True)
 
