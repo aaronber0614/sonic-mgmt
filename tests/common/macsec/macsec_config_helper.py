@@ -1,3 +1,4 @@
+import base64
 import logging
 import secrets
 import shlex
@@ -330,6 +331,7 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
         "import collections,json,socket,sys,time\n"
         "counts=collections.Counter()\n"
         "interfaces=collections.defaultdict(collections.Counter)\n"
+        "frames_observed=0\n"
         "with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x0003)) as sock:\n"
         " if sys.argv[1]!='*':\n"
         "  sock.bind((sys.argv[1],0))\n"
@@ -340,13 +342,14 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
         "   packet,address=sock.recvfrom(65535)\n"
         "  except socket.timeout:\n"
         "   break\n"
+        "  frames_observed+=1\n"
         "  if packet[12:14]!=bytes.fromhex('888e'):\n"
         "   continue\n"
         "  direction='outgoing' if address[2]==socket.PACKET_OUTGOING else 'incoming'\n"
         "  counts[direction]+=1\n"
         "  interfaces[address[0]][direction]+=1\n"
         "print(json.dumps({'eapol_12s':{'outgoing':counts['outgoing'],'incoming':counts['incoming']},"
-        "'interfaces':dict(interfaces)}))\n"
+        "'interfaces':dict(interfaces),'frames_observed':frames_observed}))\n"
     )
     duthost.command("python3 -c {} {}".format(shlex.quote(packet_script), shlex.quote(dut_port)),
                     module_ignore_errors=True)
@@ -358,7 +361,9 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
         ], module_ignore_errors=True)
         # EosHost scopes bash into a VRF; observe physical ports in PID1's netns.
         initial_ns = "bash sudo nsenter --net=/proc/1/ns/net -- "
-        peer_packet_script = "exec({!r})".format(packet_script)
+        # EOS CLI normalizes repeated spaces even inside quoted Python strings.
+        encoded_script = base64.b64encode(packet_script.encode()).decode()
+        peer_packet_script = 'import base64;exec(base64.b64decode("{}"))'.format(encoded_script)
         for command in [
             "show mac security interface | json",
             "bash ps -eo comm= | grep -Ei 'macsec|mka|wpa'",
