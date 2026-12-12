@@ -324,11 +324,11 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
     for command in commands:
         duthost.command(command, module_ignore_errors=True)
 
-    # Count EAPOL directions without logging packet payloads or writing a capture.
+    # ETH_P_ALL includes outgoing taps; filter EAPOL without logging payloads.
     packet_script = (
         "import collections,json,socket,sys,time\n"
         "counts=collections.Counter()\n"
-        "with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x888e)) as sock:\n"
+        "with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x0003)) as sock:\n"
         " sock.bind((sys.argv[1],0))\n"
         " end=time.monotonic()+12\n"
         " while time.monotonic()<end:\n"
@@ -337,6 +337,8 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
         "   packet,address=sock.recvfrom(65535)\n"
         "  except socket.timeout:\n"
         "   break\n"
+        "  if packet[12:14]!=bytes.fromhex('888e'):\n"
+        "   continue\n"
         "  counts['outgoing' if address[2]==socket.PACKET_OUTGOING else 'incoming']+=1\n"
         "print(json.dumps({'eapol_12s':{'outgoing':counts['outgoing'],'incoming':counts['incoming']}}))\n"
     )
