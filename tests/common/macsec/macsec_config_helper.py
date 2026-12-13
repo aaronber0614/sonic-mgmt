@@ -57,6 +57,8 @@ def set_macsec_profile(host, profile_name, priority, cipher_suite,
             'key {} 7 {}'.format(primary_ckn, primary_cak),
             'mka key-server priority {}'.format(priority)
             ]
+        if policy == 'security':
+            lines.append('traffic unprotected drop')
         if rekey_period:
             lines.append('mka session rekey-period {}'.format(rekey_period))
         if send_sci == 'true':
