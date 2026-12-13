@@ -1,8 +1,10 @@
 import base64
 import logging
+from pathlib import Path
 import secrets
 import shlex
 import time
+import zlib
 from passlib.hash import cisco_type7
 
 from tests.common.macsec.macsec_helper import get_mka_session, getns_prefix
@@ -373,6 +375,14 @@ def _log_vpp_macsec_readiness(duthost, dut_port, neighbor, neighbor_port):
             initial_ns + "python3 -c {} '*'".format(shlex.quote(peer_packet_script)),
         ]:
             neighbor.eos_command(commands=[command], module_ignore_errors=True)
+        agent_script = Path(__file__).with_name("eos_macsec_diagnostic.py").read_text()
+        encoded_agent_script = base64.b64encode(zlib.compress(agent_script.encode())).decode()
+        agent_command = 'import base64,zlib;exec(zlib.decompress(base64.b64decode("{}")))'.format(
+            encoded_agent_script)
+        physical_port = (getattr(neighbor, "intf_map", None) or {}).get(neighbor_port, neighbor_port)
+        neighbor.eos_command(commands=[
+            initial_ns + "python3 -c {} {}".format(shlex.quote(agent_command), shlex.quote(physical_port)),
+        ], module_ignore_errors=True)
 
 
 def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priority,
