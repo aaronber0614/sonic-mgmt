@@ -1,3 +1,6 @@
 ---
 # Path to the managed Python virtual environment on the testbed host.
 sonic_testbed_venv: "/opt/sonic-testbed/venv"
+
+# Keep the cached base unchanged until all disks backed by it have been removed.
+vsonic_use_backing_image: false

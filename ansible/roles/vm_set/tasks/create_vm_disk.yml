@@ -1,0 +1,87 @@
+- name: Check destination file existence
+  stat:
+    path: "{{ disk_image }}"
+    get_checksum: no
+  register: file_stat
+
+- name: Prepare a copy-on-write vSONiC neighbor disk
+  block:
+    - name: Require an absolute backing image path
+      assert:
+        that:
+          - src_disk_image.startswith('/')
+        fail_msg: "vSONiC backing images require an absolute path."
+
+    - name: Report vSONiC neighbor filesystem capacity
+      command:
+        argv:
+          - df
+          - -B1
+          - --output=size,used,avail,target
+          - "{{ disk_image | dirname }}"
+      changed_when: false
+
+    - name: Inspect the vSONiC backing image
+      command:
+        argv:
+          - qemu-img
+          - info
+          - --output=json
+          - --force-share
+          - "{{ src_disk_image }}"
+      register: vsonic_base_info
+      changed_when: false
+
+    - name: Require a standalone QCOW2 backing image
+      assert:
+        that:
+          - (vsonic_base_info.stdout | from_json).format == 'qcow2'
+          - "'backing-filename' not in (vsonic_base_info.stdout | from_json)"
+        fail_msg: "vSONiC overlays require a standalone QCOW2 base image."
+
+    - name: Create the vSONiC neighbor overlay
+      command:
+        argv:
+          - qemu-img
+          - create
+          - -f
+          - qcow2
+          - -F
+          - qcow2
+          - -b
+          - "{{ src_disk_image }}"
+          - "{{ disk_image }}"
+        creates: "{{ disk_image }}"
+
+    - name: Inspect the vSONiC neighbor overlay
+      command:
+        argv:
+          - qemu-img
+          - info
+          - --output=json
+          - --force-share
+          - "{{ disk_image }}"
+      register: vsonic_disk_info
+      changed_when: false
+
+    - name: Verify the vSONiC neighbor backing image
+      assert:
+        that:
+          - (vsonic_disk_info.stdout | from_json).format == 'qcow2'
+          - (vsonic_disk_info.stdout | from_json).get('backing-filename') == src_disk_image
+          - (vsonic_disk_info.stdout | from_json).get('backing-filename-format') == 'qcow2'
+          - >-
+            (vsonic_disk_info.stdout | from_json)['virtual-size'] ==
+            (vsonic_base_info.stdout | from_json)['virtual-size']
+        fail_msg: >-
+          Existing vSONiC disk does not use the expected base {{ src_disk_image }}.
+          Stop the VM and remove only its disk before changing the base or storage mode.
+  when:
+    - (vm_type | lower) == "vsonic"
+    - vsonic_use_backing_image | default(false) | bool
+
+- name: Copy {{ vm_type }} disk image for {{ hostname }}
+  copy: src={{ src_disk_image }} dest={{ disk_image }} remote_src=True
+  when:
+    - not file_stat.stat.exists
+    - (vm_type | lower) != "vsonic" or not (vsonic_use_backing_image | default(false) | bool)

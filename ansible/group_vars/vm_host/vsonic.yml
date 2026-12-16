@@ -1,4 +1,5 @@
 vsonic_image_filename: sonic-vs-1306966.img
+vsonic_use_backing_image: true
 skip_vsonic_image_downloading: false
 
 # Diagnostic-only neighbor image pinned to official VS build 1306966.

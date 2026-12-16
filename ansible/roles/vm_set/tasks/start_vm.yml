@@ -54,13 +54,8 @@
 - name: Device debug output
   debug: msg="hostname = {{ hostname }} host internal name = {{ hname }} sonic_password = {{ sonic_password }} vm_type = {{ vm_type }} serial port = {{ serial_port }} ip = {{ mgmt_ip_address }} hwsku = {{ hwsku }}"
 
-- name: Check destination file existance
-  stat: path={{ disk_image }}
-  register: file_stat
-
-- name: Copy {{ vm_type }} disk image for {{ hostname }}
-  copy: src={{ src_disk_image }} dest={{ disk_image }} remote_src=True
-  when: not file_stat.stat.exists
+- name: Prepare {{ vm_type }} disk image for {{ hostname }}
+  include_tasks: create_vm_disk.yml
 
 - name: Define vm {{ vm_name }}, hwsku {{ hwsku }}
   virt: name={{ vm_name }}
