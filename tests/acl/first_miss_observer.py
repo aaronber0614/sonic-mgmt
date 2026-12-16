@@ -67,10 +67,11 @@ def snapshot_worker(node, results, remote_script, destination):
             argv=["python3", remote_script, "snapshot", destination], module_ignore_errors=True,
         )
     else:
+        commands = ["bash date -u +%Y-%m-%dT%H:%M:%S.%NZ", "show ip bgp summary", "show ipv6 bgp summary"]
+        commands.extend("show lacp interface {} | json".format(port) for port in node["ports"])
+        commands.append("show interfaces status")
         response = host.eos_command(
-            commands=["bash date -u +%Y-%m-%dT%H:%M:%S.%NZ", "show ip bgp summary",
-                      "show ipv6 bgp summary", "show lacp interfaces", "show interfaces status"],
-            module_ignore_errors=True,
+            commands=commands, module_ignore_errors=True,
         )
     results[node["name"]] = {"started_at": started_at, "response": response, "ended_at": utcnow()}
 
@@ -87,7 +88,10 @@ class Observer:
         names = {entry["name"] for entry in minigraph["minigraph_neighbors"].values() if "T2" in entry["name"]}
         assert names, "ACL diagnostic requires upstream T2 peer snapshots"
         self.nodes = [{"name": dut.hostname, "host": dut, "role": "dut"}]
-        self.nodes.extend({"name": name, "host": nbrhosts[name]["host"], "role": "peer"} for name in sorted(names))
+        for name in sorted(names):
+            ports = sorted({entry["port"] for entry in minigraph["minigraph_neighbors"].values()
+                            if entry["name"] == name})
+            self.nodes.append({"name": name, "host": nbrhosts[name]["host"], "role": "peer", "ports": ports})
 
     def run(self, operation):
         response = self.dut.command(

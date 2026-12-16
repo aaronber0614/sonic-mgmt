@@ -10,6 +10,7 @@ import pytest
 
 from tests.acl import first_miss_observer as observer
 from tests.acl import first_miss_sampler as sampler
+from tests.common.helpers import parallel as parallel_helpers
 
 
 pytest_plugins = ["pytester"]
@@ -124,6 +125,24 @@ def test_sampler_records_timeouts_and_missing_commands(monkeypatch):
     assert results[0]["error"] == "command_timeout"
     assert results[1]["error"] == "FileNotFoundError"
     assert all(result["started_at"] <= result["ended_at"] for result in results)
+
+
+def test_peer_snapshot_queries_each_logical_lag_member_once(monkeypatch):
+    monkeypatch.setattr(parallel_helpers, "logger", Mock())
+    peer = Mock()
+    peer.eos_command.return_value = {"stdout": ["peer state"]}
+    graph = {"minigraph_neighbors": {
+        "Ethernet0": {"name": "ARISTA01T2", "port": "Ethernet1"},
+        "Ethernet4": {"name": "ARISTA01T2", "port": "Ethernet2"},
+    }}
+    probe = observer.Observer(SimpleNamespace(hostname="dut"), graph, {"ARISTA01T2": {"host": peer}})
+    results = {}
+    observer.snapshot_worker(node=probe.nodes[1], results=results, remote_script="unused", destination="192.172.0.85")
+    commands = peer.eos_command.call_args.kwargs["commands"]
+    assert [command for command in commands if command.startswith("show lacp")] == [
+        "show lacp interface Ethernet1 | json", "show lacp interface Ethernet2 | json",
+    ]
+    assert results["ARISTA01T2"]["response"] == {"stdout": ["peer state"]}
 
 
 def test_sampler_rejects_reused_pid(monkeypatch, tmp_path):
