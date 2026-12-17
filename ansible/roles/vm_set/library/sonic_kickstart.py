@@ -3,6 +3,7 @@
 from ansible.module_utils.basic import AnsibleModule
 from telnetlib3 import Telnet
 import logging
+import re
 import time
 from ansible.module_utils.debug_utils import config_module_logging
 
@@ -10,11 +11,53 @@ config_module_logging('sonic_kickstart')
 
 
 class EMatchNotFound(Exception):
-    def __init__(self, phase, timeout, elapsed):
+    def __init__(self, phase, timeout, elapsed, startup_diagnostics=None):
         super(EMatchNotFound, self).__init__("Match for output isn't found")
         self.phase = phase
         self.timeout = timeout
         self.elapsed = elapsed
+        self.startup_diagnostics = startup_diagnostics
+
+
+def parse_startup_snapshot(output):
+    units = {'swss.service', 'syncd.service', 'database.service', 'interfaces-config.service'}
+    allowed_values = {
+        'ActiveState': {'active', 'reloading', 'inactive', 'failed', 'activating',
+                        'deactivating', 'maintenance', 'refreshing'},
+        'Result': {'success', 'resources', 'timeout', 'exit-code', 'signal', 'core-dump',
+                   'watchdog', 'start-limit-hit', 'oom-kill', 'protocol', 'exec-condition'},
+    }
+    result = {'status': 'partial_snapshot', 'units': {}, 'containers': {}}
+    text = output.decode('ascii', errors='replace')
+    for block in re.split(r'\r?\n\r?\n', text):
+        fields = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        unit = fields.get('Id')
+        if unit in units:
+            result['units'][unit] = {}
+            for key, value in fields.items():
+                if value in allowed_values.get(key, set()):
+                    result['units'][unit][key] = value
+                elif key == 'ExecMainStatus' and re.fullmatch(r'\d{1,3}', value) and int(value) <= 255:
+                    result['units'][unit][key] = int(value)
+    for line in text.splitlines():
+        match = re.fullmatch(r'__SONIC_KICKSTART_(SYSTEMCTL|DOCKER)_RC__(\d{1,3})', line)
+        if match and int(match[2]) <= 255:
+            result[match[1].lower() + '_rc'] = int(match[2])
+        match = re.fullmatch(
+            r'__SONIC_KICKSTART_CONTAINER__/(swss|syncd|database) '
+            r'(created|running|paused|restarting|removing|exited|dead) '
+            r'(-?\d{1,10}) (\d{1,10}) (true|false)', line)
+        if match:
+            result['containers'][match[1]] = {
+                'status': match[2], 'exit_code': int(match[3]),
+                'restart_count': int(match[4]), 'oom_killed': match[5] == 'true',
+            }
+    if (set(result['units']) == units
+            and all(len(properties) == 3 for properties in result['units'].values())
+            and len(result['containers']) == 3
+            and result.get('systemctl_rc') == 0 and result.get('docker_rc') == 0):
+        result['status'] = 'complete'
+    return result
 
 
 class SerialSession(object):
@@ -46,11 +89,38 @@ class SerialSession(object):
                 [x.encode('ascii') for x in wait_for], timeout)
             logging.debug('Console phase=%s match_index=%s', phase, index)
             if index == -1:
-                raise EMatchNotFound(phase, timeout, round(time.monotonic() - started_at, 3))
+                elapsed = round(time.monotonic() - started_at, 3)
+                diagnostics = self.collect_startup_diagnostics() if phase == 'swss_readiness' else None
+                raise EMatchNotFound(phase, timeout, elapsed, diagnostics)
         else:
             index = 0
 
         return index
+
+    def collect_startup_diagnostics(self):
+        # Interrupt only the already-failed readiness loop; never continue configuration.
+        try:
+            self.tn.write(b'\x03\n')
+            index, _, _ = self.tn.expect([rb'(?m)^[^\r\n]*# ?$'], 5)
+            if index == -1:
+                return {'status': 'prompt_timeout'}
+            self.tn.write(
+                b'timeout 5s systemctl show --no-pager -p Id -p ActiveState -p Result -p ExecMainStatus '
+                b'swss.service syncd.service database.service interfaces-config.service; '
+                b'printf "\\n__SONIC_KICKSTART_SYSTEMCTL_RC__%s\\n" "$?"; '
+                b'timeout 5s docker inspect --format '
+                b"'__SONIC_KICKSTART_CONTAINER__{{.Name}} {{.State.Status}} {{.State.ExitCode}} "
+                b"{{.RestartCount}} {{.State.OOMKilled}}' swss syncd database; "
+                b'printf "\\n__SONIC_KICKSTART_DOCKER_RC__%s\\n" "$?"; '
+                b'printf "\\n__SONIC_KICKSTART_END__\\n"\n')
+            index, _, output = self.tn.expect([rb'(?m)^__SONIC_KICKSTART_END__\r?$'], 15)
+            if index == -1:
+                return {'status': 'snapshot_timeout'}
+            return parse_startup_snapshot(output)
+        except EOFError:
+            return {'status': 'console_eof'}
+        except OSError:
+            return {'status': 'console_io_error'}
 
     def login(self, user, passwords):
         while True:
@@ -155,6 +225,8 @@ def main():
                   'kickstart_phase': e.phase,
                   'wait_timeout_seconds': e.timeout,
                   'wait_elapsed_seconds': e.elapsed}
+        if e.startup_diagnostics is not None:
+            result['startup_diagnostics'] = e.startup_diagnostics
     except Exception as e:
         module.fail_json(msg=str(e))
 

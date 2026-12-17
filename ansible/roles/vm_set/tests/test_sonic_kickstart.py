@@ -2,7 +2,10 @@ import itertools
 import json
 import logging
 from pathlib import Path
+import re
 import runpy
+import shlex
+import subprocess
 import sys
 import types
 import unittest
@@ -21,12 +24,25 @@ PARAMETERS = {
     "num_asic": "1",
 }
 CONSOLE_TEXT = b"RAW-CONSOLE-MUST-NOT-LEAK synthetic-old-password synthetic-new-password"
+STARTUP_SNAPSHOT = (
+    b"Id=swss.service\r\nActiveState=activating\r\nResult=success\r\nExecMainStatus=0\r\n\r\n"
+    b"ExecMainStatus=1\r\nResult=exit-code\r\nId=syncd.service\r\nActiveState=failed\r\n\r\n"
+    b"Id=database.service\r\nActiveState=active\r\nResult=success\r\nExecMainStatus=0\r\n\r\n"
+    b"Id=interfaces-config.service\r\nActiveState=active\r\nResult=success\r\nExecMainStatus=0\r\n"
+    b"__SONIC_KICKSTART_SYSTEMCTL_RC__0\r\n"
+    b"__SONIC_KICKSTART_CONTAINER__/swss running 0 0 false\r\n"
+    b"__SONIC_KICKSTART_CONTAINER__/syncd restarting 1 4 false\r\n"
+    b"__SONIC_KICKSTART_CONTAINER__/database running 0 0 false\r\n"
+    b"__SONIC_KICKSTART_DOCKER_RC__0\r\n"
+)
 
 
 class FakeTelnet:
-    def __init__(self, fail_at=None, eof_at=None):
+    def __init__(self, fail_at=None, eof_at=None, diagnostic_failure=None, snapshot=STARTUP_SNAPSHOT):
         self.fail_at = fail_at
         self.eof_at = eof_at
+        self.diagnostic_failure = diagnostic_failure
+        self.snapshot = snapshot
         self.writes = []
         self.expects = []
 
@@ -40,6 +56,15 @@ class FakeTelnet:
             raise EOFError
         if position == self.fail_at:
             return -1, None, CONSOLE_TEXT
+        if self.fail_at == 5 and position == 6:
+            if self.diagnostic_failure == "console_eof":
+                raise EOFError
+            if self.diagnostic_failure == "console_io_error":
+                raise OSError("RAW-CONSOLE-MUST-NOT-LEAK")
+            if self.diagnostic_failure == "prompt_timeout":
+                return -1, None, CONSOLE_TEXT
+        if self.fail_at == 5 and position == 7:
+            return (-1 if self.diagnostic_failure == "snapshot_timeout" else 0), None, self.snapshot + CONSOLE_TEXT
         return (1 if position == 3 else 0), None, CONSOLE_TEXT
 
     def close(self):
@@ -47,8 +72,8 @@ class FakeTelnet:
 
 
 class TestSonicKickstart(unittest.TestCase):
-    def run_kickstart(self, fail_at=None, eof_at=None, num_asic="1"):
-        serial = FakeTelnet(fail_at=fail_at, eof_at=eof_at)
+    def run_kickstart(self, fail_at=None, eof_at=None, num_asic="1", **diagnostic_options):
+        serial = FakeTelnet(fail_at=fail_at, eof_at=eof_at, **diagnostic_options)
         module = mock.Mock()
         module.params = dict(PARAMETERS, num_asic=num_asic)
         result = {}
@@ -103,10 +128,85 @@ class TestSonicKickstart(unittest.TestCase):
                 self.assertEqual(result["msg"], "Match for output isn't found")
                 self.assertEqual(result["wait_timeout_seconds"], {1: 300, 5: 180}.get(position, 60))
                 self.assertEqual(result["wait_elapsed_seconds"], 0.25)
-                self.assertEqual(len(serial.expects), position)
+                self.assertEqual(len(serial.expects), position + (2 if phase == "swss_readiness" else 0))
                 self.assertTrue(spec["passwords"]["no_log"])
                 self.assertTrue(spec["new_password"]["no_log"])
                 self.assert_no_sensitive_output(result, logs)
+
+    def test_swss_failure_collects_only_whitelisted_startup_state(self):
+        """Diagnose service/container startup after failure without changing the original readiness gate."""
+        result, serial, logs, _ = self.run_kickstart(fail_at=5)
+        snapshot = result["startup_diagnostics"]
+        self.assertEqual(snapshot["status"], "complete")
+        self.assertEqual(snapshot["units"]["syncd.service"], {
+            "ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": 1,
+        })
+        self.assertEqual(snapshot["containers"]["syncd"], {
+            "status": "restarting", "exit_code": 1, "restart_count": 4, "oom_killed": False,
+        })
+        self.assertEqual(result["kickstart_code"], -1)
+        self.assertEqual(result["kickstart_phase"], "swss_readiness")
+        self.assertEqual(result["wait_timeout_seconds"], 180)
+        self.assertEqual(result["wait_elapsed_seconds"], 0.25)
+        self.assertEqual(serial.writes[6], b"\x03\n")
+        self.assertIn(b"systemctl show", serial.writes[7])
+        self.assertIn(b"docker inspect", serial.writes[7])
+        self.assertEqual([timeout for _, timeout in serial.expects][-2:], [5, 15])
+        self.assert_no_sensitive_output(result, logs)
+
+    def test_diagnostic_disconnects_and_timeouts_keep_the_primary_failure(self):
+        """Report unavailable diagnostics explicitly while preserving the original failed kickstart."""
+        for failure in ("console_eof", "console_io_error", "prompt_timeout", "snapshot_timeout"):
+            with self.subTest(failure=failure):
+                result, _, logs, _ = self.run_kickstart(fail_at=5, diagnostic_failure=failure)
+                self.assertEqual(result["startup_diagnostics"]["status"], failure)
+                self.assertEqual(result["kickstart_code"], -1)
+                self.assertEqual(result["kickstart_phase"], "swss_readiness")
+                self.assertEqual(result["wait_timeout_seconds"], 180)
+                self.assertFalse(result["changed"])
+                self.assert_no_sensitive_output(result, logs)
+
+    def test_snapshot_command_and_end_marker_ignore_terminal_echo(self):
+        """Execute the actual probe against shell fixtures and match its output, not the echoed command."""
+        _, serial, _, _ = self.run_kickstart(fail_at=5)
+        command = serial.writes[-1]
+        units = STARTUP_SNAPSHOT.split(b"__SONIC_KICKSTART_SYSTEMCTL_RC__")[0]
+        containers = b"\n".join(line for line in STARTUP_SNAPSHOT.splitlines()
+                                if line.startswith(b"__SONIC_KICKSTART_CONTAINER__")) + b"\n"
+        fixture = (
+            'timeout() { shift; "$@"; }\n'
+            "systemctl() { printf '%s' " + shlex.quote(units.decode("ascii")) + "; }\n"
+            "docker() { printf '%s' " + shlex.quote(containers.decode("ascii")) + "; }\n"
+        )
+        completed = subprocess.run(["bash", "-c", fixture + command.decode("ascii")],
+                                   capture_output=True, check=True)
+        matches = list(re.finditer(serial.expects[-1][0][0], command + completed.stdout))
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].group(), b"__SONIC_KICKSTART_END__")
+        result, _, logs, _ = self.run_kickstart(fail_at=5, snapshot=completed.stdout)
+        self.assertEqual(result["startup_diagnostics"]["status"], "complete")
+        self.assertEqual(result["startup_diagnostics"]["systemctl_rc"], 0)
+        self.assertEqual(result["startup_diagnostics"]["docker_rc"], 0)
+        self.assert_no_sensitive_output(result, logs)
+
+    def test_incomplete_snapshot_does_not_report_collection_success(self):
+        """Reject unknown units, property values and container data without leaking their content."""
+        snapshot = (
+            b"Id=swss.service\r\nActiveState=synthetic-old-password\r\nResult=success\r\n\r\n"
+            b"Id=untrusted.service\r\nActiveState=active\r\n"
+            b"__SONIC_KICKSTART_CONTAINER__/syncd restarting 1 4 false synthetic-new-password\r\n"
+            b"__SONIC_KICKSTART_SYSTEMCTL_RC__1\r\n"
+            b"__SONIC_KICKSTART_DOCKER_RC__1\r\n"
+        )
+        result, _, logs, _ = self.run_kickstart(fail_at=5, snapshot=snapshot)
+        diagnostics = result["startup_diagnostics"]
+        self.assertEqual(diagnostics["status"], "partial_snapshot")
+        self.assertNotIn("ActiveState", diagnostics["units"]["swss.service"])
+        self.assertNotIn("untrusted.service", diagnostics["units"])
+        self.assertEqual(diagnostics["containers"], {})
+        self.assertEqual(diagnostics["systemctl_rc"], 1)
+        self.assertEqual(diagnostics["docker_rc"], 1)
+        self.assert_no_sensitive_output(result, logs)
 
     def test_success_keeps_the_existing_console_protocol_and_readiness_waits(self):
         """Keep successful wire commands, readiness waits and the original result unchanged."""
